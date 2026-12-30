@@ -1,0 +1,117 @@
+hi <?php
+
+declare(strict_types=1);
+
+namespace App\Services\Github;
+
+use RuntimeException;
+use Illuminate\Support\Facades\Http;
+use Symfony\Component\HttpFoundation\Response;
+
+/** Laravel service. Call only after project/task authorization. */
+final class CodeReviewPatchService
+{
+    /** Returns a consolidated three-dot diff in memory; never writes a file. */
+    public function generatePatch(
+        string $repositoryUrl,
+        string $branchName,
+        string $accessToken,
+        string $baseBranch = 'main',
+        string $apiBaseUrl = 'https://api.github.com'
+    ): string {
+        // Public GitHub only. Extend with an administrator-controlled host allowlist
+        // if GitHub Enterprise Server support is required.
+        if (rtrim($apiBaseUrl, '/') !== 'https://api.github.com') {
+            throw new RuntimeException('Unsupported GitHub API host.', 422);
+        }
+        $url = trim($repositoryUrl);
+        if (!preg_match('~\A(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/?\z~i', $url, $matches)) {
+            throw new RuntimeException('Invalid GitHub repository URL.', 422);
+        }
+        $owner = $matches[1];
+        $repo = preg_replace('/\.git$/i', '', $matches[2]);
+        if ($repo === '' || $repo === '.' || $repo === '..' || trim($accessToken) === '') {
+            throw new RuntimeException('Invalid repository or missing GitHub credentials.', 422);
+        }
+        foreach ([$baseBranch, $branchName] as $ref) {
+            if ($ref === '' || strlen($ref) > 1024 || preg_match('/[\x00-\x20\x7f]/', $ref) || str_contains($ref, '..') || str_contains($ref, ':')) {
+                throw new RuntimeException('Invalid comparison branch.', 422);
+            }
+        }
+        $endpoint = 'https://api.github.com/repos/' . rawurlencode($owner) . '/' . rawurlencode($repo)
+            . '/compare/' . rawurlencode($baseBranch) . '...' . rawurlencode($branchName);
+        try {
+            $response = Http::withToken($accessToken)
+                ->withHeaders([
+                    'Accept' => 'application/vnd.github.diff',
+                    'X-GitHub-Api-Version' => '2022-11-28',
+                    'User-Agent' => 'SMARTERP-CodeReview',
+                ])
+                ->connectTimeout(10)->timeout(60)
+                ->withOptions(['allow_redirects' => false, 'stream' => true, 'http_errors' => false])
+                ->get($endpoint);
+        } catch (\Illuminate\Http\Client\ConnectionException $e) {
+            throw new RuntimeException('GitHub connection failed or timed out.', 502);
+        }
+        $stream = $response->toPsrResponse()->getBody();
+        try {
+            if (!$response->successful()) {
+                $status = $response->status();
+                $limited = $status === 429 || ($status === 403 && ($response->header('X-RateLimit-Remaining') === '0' || $response->header('Retry-After') !== ''));
+                $message = $limited ? 'GitHub rate limit reached. Try again later.' : match ($status) {
+                    401 => 'GitHub authentication failed.',
+                    403 => 'GitHub repository access denied.',
+                    404 => 'Repository or comparison branch not found, or access is unavailable.',
+                    409 => 'Repository history cannot be compared.',
+                    422 => 'GitHub could not compare the specified branches.',
+                    406, 413 => 'GitHub could not return the requested diff; comparison may be too large.',
+                    default => 'GitHub comparison request failed.',
+                };
+                throw new RuntimeException($message, $limited ? 429 : 502);
+            }
+            // Bound memory consumption; do not use a disk-backed temporary stream.
+            $limit = 20 * 1024 * 1024;
+            $patch = '';
+            while (!$stream->eof()) {
+                $chunk = $stream->read(65536);
+                if ($chunk === '' && !$stream->eof()) {
+                    throw new RuntimeException('GitHub diff stream interrupted.', 502);
+                }
+                if (strlen($patch) + strlen($chunk) > $limit) {
+                    throw new RuntimeException('Patch exceeds the 20 MiB download limit.', 413);
+                }
+                $patch .= $chunk;
+            }
+            if (trim($patch) === '') {
+                throw new RuntimeException('No code changes found between the branches.', 422);
+            }
+            if (!str_starts_with($patch, 'diff --git ')) {
+                throw new RuntimeException('GitHub returned an unexpected diff format.', 502);
+            }
+            return $patch;
+        } finally {
+            $stream->close();
+        }
+    }
+
+    /** Direct HTTP attachment; no filesystem or database persistence. */
+    public function downloadPatch(
+        string $repositoryUrl,
+        string $branchName,
+        string $accessToken,
+        string $baseBranch = 'main',
+        string $projectName = 'project',
+        string $taskId = 'task',
+        string $apiBaseUrl = 'https://api.github.com'
+    ): Response {
+        $patch = $this->generatePatch($repositoryUrl, $branchName, $accessToken, $baseBranch, $apiBaseUrl);
+        $safe = static fn (string $value): string => substr(trim(preg_replace('/[^A-Za-z0-9_-]+/', '_', $value), '_'), 0, 65) ?: 'unknown';
+        $filename = sprintf('%s_TASK%s_%s_%s.patch', $safe($projectName), $safe($taskId), $safe($branchName), gmdate('Ymd_His'));
+        return response($patch, 200, [
+            'Content-Type' => 'application/octet-stream',
+            'Content-Disposition' => 'attachment; filename="' . $filename . '"',
+            'Cache-Control' => 'private, no-store, max-age=0',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+}
