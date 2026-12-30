@@ -1,0 +1,1080 @@
+<?php
+
+namespace App\Http\Controllers\Settings;
+
+use App\Http\Controllers\Controller;
+use App\Models\ProjectGithubRepositoryMapping;
+use App\Models\ProjectTask;
+use App\Models\ProjectTaskGithubBranch;
+use App\Models\ProjectTaskGithubBranchAudit;
+use App\Modules\Projects\Project\Services\ProjectService;
+use App\Services\Github\CodeReviewPatchService;
+use App\Services\Github\GithubBranchConflictException;
+use App\Services\Github\ProjectTaskGithubBranchService;
+use Illuminate\Database\QueryException;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Log;
+use PDOException;
+use RuntimeException;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\Exception\ConflictHttpException;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
+use Throwable;
+
+class ProjectTaskGithubBranchController extends Controller
+{
+    public function index(
+        Request $request,
+        int $project,
+        int $task,
+        ProjectService $projectService,
+        ProjectTaskGithubBranchService $branchService
+    ): JsonResponse {
+        // GB01 / GB-R04 / GB15: Return stored branches immediately; run bounded remote sync only on explicit refresh.
+        $projectService->authorizeTaskBranchRead($project);
+        $uiPermissions = $projectService->getTaskBranchUiPermissions($project);
+
+        if (!$this->findTaskInProject($project, $task)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The selected task does not belong to this project.',
+            ], 404);
+        }
+
+        try {
+            $syncStats = ['synced_count' => 0, 'partial' => false, 'stale_remaining' => 0];
+            if ($request->boolean('refresh')) {
+                $syncStats = $branchService->syncTaskBranchesWithGithub(
+                    $project,
+                    $task,
+                    auth()->id(),
+                    false
+                );
+            }
+
+            $mappingsByRepoId = $this->loadProjectRepositoryMappingsByRepoId($project);
+
+            $branches = ProjectTaskGithubBranch::with('creator:id,firstname,lastname')
+                ->where('project_id', $project)
+                ->where('task_id', $task)
+                ->whereIn('branch_status', ['created', 'linked'])
+                ->latest()
+                ->get()
+                ->map(fn (ProjectTaskGithubBranch $branch) => $this->formatBranch($branch, $mappingsByRepoId));
+
+            // GB-R02: Always return unresolved local DB pending operations regardless of remote/mapping state.
+            $pendingOperations = ProjectTaskGithubBranch::where('project_id', $project)
+                ->where('task_id', $task)
+                ->where('branch_status', 'pending')
+                ->orderByDesc('id')
+                ->get()
+                ->map(fn (ProjectTaskGithubBranch $pending) => $this->formatPendingOperation($pending));
+
+            return response()->json([
+                'success' => true,
+                'branches' => $branches,
+                'pending_operations' => $pendingOperations,
+                'status_synced' => ($syncStats['synced_count'] ?? 0) > 0,
+                'sync_partial' => (bool) ($syncStats['partial'] ?? false),
+                'stale_remaining' => (int) ($syncStats['stale_remaining'] ?? 0),
+                'can_manage' => (bool) ($uiPermissions['can_manage'] ?? false),
+                'can_abandon_pending' => (bool) ($uiPermissions['can_abandon_pending'] ?? false),
+            ]);
+        } catch (Throwable $e) {
+            Log::error('Unable to retrieve task branches.', [
+                'project_id' => $project,
+                'task_id' => $task,
+                'exception' => get_class($e),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Unable to retrieve task branches.',
+            ], 500);
+        }
+    }
+
+    /**
+     * Explicit deliberate status refresh endpoint for settled task branches (GB-R04).
+     */
+    public function sync(
+        Request $request,
+        int $project,
+        int $task,
+        ProjectService $projectService,
+        ProjectTaskGithubBranchService $branchService
+    ): JsonResponse {
+        $projectService->authorizeTaskBranchRead($project);
+        $uiPermissions = $projectService->getTaskBranchUiPermissions($project);
+
+        $validated = $request->validate([
+            'repository_id' => ['nullable', 'integer'],
+            'offset' => ['nullable', 'integer', 'min:0'],
+        ]);
+
+        if (!$this->findTaskInProject($project, $task)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The selected task does not belong to this project.',
+            ], 404);
+        }
+
+        try {
+            $syncStats = $branchService->syncTaskBranchesWithGithub(
+                $project,
+                $task,
+                auth()->id(),
+                true,
+                isset($validated['repository_id']) ? (int) $validated['repository_id'] : null,
+                (int) ($validated['offset'] ?? 0)
+            );
+
+            $mappingsByRepoId = $this->loadProjectRepositoryMappingsByRepoId($project);
+
+            $branches = ProjectTaskGithubBranch::with('creator:id,firstname,lastname')
+                ->where('project_id', $project)
+                ->where('task_id', $task)
+                ->whereIn('branch_status', ['created', 'linked'])
+                ->latest()
+                ->get()
+                ->map(fn (ProjectTaskGithubBranch $branch) => $this->formatBranch($branch, $mappingsByRepoId));
+
+            $pendingOperations = ProjectTaskGithubBranch::where('project_id', $project)
+                ->where('task_id', $task)
+                ->where('branch_status', 'pending')
+                ->orderByDesc('id')
+                ->get()
+                ->map(fn (ProjectTaskGithubBranch $pending) => $this->formatPendingOperation($pending));
+
+            return response()->json([
+                'success' => true,
+                'branches' => $branches,
+                'pending_operations' => $pendingOperations,
+                'status_synced' => ($syncStats['synced_count'] ?? 0) > 0,
+                'sync_partial' => (bool) ($syncStats['partial'] ?? false),
+                'stale_remaining' => (int) ($syncStats['stale_remaining'] ?? 0),
+                'next_offset' => $syncStats['next_offset'] ?? null,
+                'total_candidates' => (int) ($syncStats['total_candidates'] ?? $branches->count()),
+                'network_errors' => (int) ($syncStats['network_errors'] ?? 0),
+                'can_manage' => (bool) ($uiPermissions['can_manage'] ?? false),
+                'can_abandon_pending' => (bool) ($uiPermissions['can_abandon_pending'] ?? false),
+            ]);
+        } catch (Throwable $e) {
+            Log::error('Unable to synchronize task branches.', [
+                'project_id' => $project,
+                'task_id' => $task,
+                'exception' => get_class($e),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Unable to synchronize task branches.',
+            ], 500);
+        }
+    }
+
+    public function auditHistory(
+        Request $request,
+        int $project,
+        int $task,
+        ProjectService $projectService
+    ): JsonResponse {
+        // GB01 / GB09 / GB15: Keep explicit read authorization outside broad Throwable catch.
+        $projectService->authorizeTaskBranchRead($project);
+
+        if (!$this->findTaskInProject($project, $task)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The selected task does not belong to this project.',
+            ], 404);
+        }
+
+        try {
+            // GB17: Paginate audit history with stable ID ordering and capped page size.
+            $perPage = max(1, min(100, (int) $request->query('per_page', 15)));
+            $page = max(1, (int) $request->query('page', 1));
+
+            $paginator = ProjectTaskGithubBranchAudit::with([
+                'branch',
+                'performer:id,firstname,lastname',
+            ])
+                ->where('project_id', $project)
+                ->where('task_id', $task)
+                ->orderByDesc('id')
+                ->paginate($perPage, ['*'], 'page', $page);
+
+            $audits = collect($paginator->items())->map(function (ProjectTaskGithubBranchAudit $audit) {
+                $owner = $audit->repository_owner ?? $audit->branch?->repository_owner;
+                $repo = $audit->repository_name ?? $audit->branch?->repository_name;
+                $effectiveAction = $audit->outcome_code === 'REMOTE_BRANCH_DELETED'
+                    ? 'deleted'
+                    : $audit->action;
+
+                return [
+                    'id' => $audit->id,
+                    'action' => $effectiveAction,
+                    'outcome_code' => $audit->outcome_code,
+                    'correlation_id' => $audit->correlation_id,
+                    'repository_owner' => $owner,
+                    'repository_name' => $repo,
+                    'branch_name' => $audit->branch_name ?? $audit->branch?->branch_name,
+                    'source_branch' => $audit->source_branch ?? $audit->branch?->source_branch,
+                    'source_commit_sha' => $audit->source_commit_sha,
+                    'linked_head_sha' => $audit->linked_head_sha,
+                    'details' => $audit->details,
+                    'performed_by_name' => $audit->performer
+                        ? trim($audit->performer->firstname . ' ' . $audit->performer->lastname)
+                        : '-',
+                    'created_at' => $audit->created_at?->toIso8601String(),
+                    'created_at_formatted' => $audit->created_at?->format('d M Y, h:i A') ?? '-',
+                ];
+            })->values();
+
+            return response()->json([
+                'success' => true,
+                'audits' => $audits,
+                'pagination' => [
+                    'current_page' => $paginator->currentPage(),
+                    'last_page' => $paginator->lastPage(),
+                    'per_page' => $paginator->perPage(),
+                    'total' => $paginator->total(),
+                ],
+            ]);
+        } catch (Throwable $e) {
+            Log::error('Unable to retrieve branch audit history.', [
+                'project_id' => $project,
+                'task_id' => $task,
+                'exception' => get_class($e),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Unable to retrieve branch audit history.',
+            ], 500);
+        }
+    }
+
+    /**
+     * GB11 / GB15 / GB18 / GB23: Return the authoritative server-generated branch preview from persisted state.
+     */
+    public function preview(
+        Request $request,
+        int $project,
+        int $task,
+        ProjectService $projectService,
+        ProjectTaskGithubBranchService $branchService
+    ): JsonResponse {
+        $projectService->authorizeTaskBranchRead($project);
+
+        $validated = $request->validate([
+            'repository_id' => ['nullable', 'integer'],
+            'additional' => ['nullable', 'boolean'],
+        ]);
+
+        try {
+            $taskRecord = $this->findTaskInProject($project, $task);
+
+            if (!$taskRecord) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'The selected task does not belong to this project.',
+                ], 404);
+            }
+
+            $preview = $branchService->resolveBranchPreview(
+                $project,
+                (int) $taskRecord->id,
+                isset($validated['repository_id']) ? (int) $validated['repository_id'] : null,
+                (bool) ($validated['additional'] ?? false)
+            );
+
+            return response()->json(array_merge([
+                'success' => true,
+            ], $preview));
+        } catch (QueryException|PDOException $e) {
+            Log::error('Database error while resolving GitHub branch preview.', [
+                'project_id' => $project,
+                'task_id' => $task,
+                'exception' => get_class($e),
+                'code' => $e->getCode(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Unable to verify branch preview due to a database error.',
+            ], 500);
+        } catch (RuntimeException $e) {
+            return response()->json([
+                'success' => false,
+                'branch_name' => null,
+                'persisted_title' => $taskRecord->title ?? null,
+                'max_slug_length' => $branchService->getMaxSlugLength($project, (int) ($taskRecord->id ?? $task)),
+                'message' => $e->getMessage(),
+            ], 422);
+        } catch (Throwable $e) {
+            Log::error('Unexpected error while resolving GitHub branch preview.', [
+                'project_id' => $project,
+                'task_id' => $task,
+                'exception' => get_class($e),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Unable to verify branch preview.',
+            ], 500);
+        }
+    }
+
+    public function store(
+        Request $request,
+        int $project,
+        int $task,
+        ProjectService $projectService,
+        ProjectTaskGithubBranchService $branchService
+    ): JsonResponse {
+        return $this->processBranchRequest(
+            $request,
+            $project,
+            $task,
+            $projectService,
+            $branchService,
+            false
+        );
+    }
+
+    public function link(
+        Request $request,
+        int $project,
+        int $task,
+        ProjectService $projectService,
+        ProjectTaskGithubBranchService $branchService
+    ): JsonResponse {
+        return $this->processBranchRequest(
+            $request,
+            $project,
+            $task,
+            $projectService,
+            $branchService,
+            true
+        );
+    }
+
+    /**
+     * Local DB listing of all unresolved pending operations for a project (including task_id=NULL orphans, GB-R02).
+     */
+    public function projectPendingOperations(
+        int $project,
+        ProjectService $projectService
+    ): JsonResponse {
+        $projectService->authorizeProjectIntegrationManagement($project);
+
+        $rows = ProjectTaskGithubBranch::with(['task:id,title', 'creator:id,firstname,lastname'])
+            ->where('project_id', $project)
+            ->where('branch_status', 'pending')
+            ->orderByDesc('id')
+            ->get()
+            ->map(fn (ProjectTaskGithubBranch $row) => $this->formatPendingOperation($row));
+
+        return response()->json([
+            'success' => true,
+            'pending_operations' => $rows,
+            'can_abandon_pending' => true,
+        ]);
+    }
+
+    /**
+     * Local DB listing of all unresolved pending operations across projects for GitHub Settings admins (GB-R02).
+     */
+    public function globalPendingOperations(ProjectService $projectService): JsonResponse
+    {
+        $user = auth()->user();
+
+        if (!$user || (!$user->isAdmin() && !$projectService->hasProjectsSystemPermission($user, true))) {
+            abort(403, 'You are not authorized to manage GitHub pending operations.');
+        }
+
+        $rows = ProjectTaskGithubBranch::with(['task:id,title', 'creator:id,firstname,lastname'])
+            ->where('branch_status', 'pending')
+            ->orderByDesc('id')
+            ->get()
+            ->map(fn (ProjectTaskGithubBranch $row) => $this->formatPendingOperation($row));
+
+        return response()->json([
+            'success' => true,
+            'pending_operations' => $rows,
+            'can_abandon_pending' => true,
+        ]);
+    }
+
+    /**
+     * Authorized endpoint to reconcile or abandon an unresolved pending operation (GB27 / GB-R02 / GB-R21).
+     */
+    public function reconcilePending(
+        Request $request,
+        int $project,
+        int $task,
+        ProjectService $projectService,
+        ProjectTaskGithubBranchService $branchService
+    ): JsonResponse {
+        $requestedAction = strtolower(trim((string) $request->input('action', 'reconcile')));
+
+        // GB-R21: Abandoning an unresolved pending operation requires integration-management/admin permission.
+        if ($requestedAction === 'abandon') {
+            $projectService->authorizeProjectIntegrationManagement($project);
+        } else {
+            $projectService->authorizeTaskBranchManagement($project);
+        }
+
+        $validated = $request->validate([
+            'repository_id' => ['required', 'integer'],
+            'source_branch' => ['nullable', 'string', 'max:255'],
+            'link_existing' => ['nullable', 'boolean'],
+            'action' => ['nullable', 'in:reconcile,abandon'],
+            'abandon_reason' => ['nullable', 'required_if:action,abandon', 'string', 'max:255'],
+            'acknowledge_unknown_remote' => ['nullable', 'required_if:action,abandon', 'accepted'],
+            'expected_branch_name' => ['nullable', 'required_if:link_existing,1,true', 'required_if:action,abandon', 'string', 'max:191'],
+            'expected_operation_id' => ['nullable', 'required_if:link_existing,1,true', 'required_if:action,abandon', 'string', 'max:64'],
+            'expected_head_sha' => ['nullable', 'required_if:link_existing,1,true', 'string', 'regex:/^[0-9a-f]{40}$/i'],
+        ]);
+
+        $action = (string) ($validated['action'] ?? 'reconcile');
+
+        if ($action === 'abandon' && trim((string) ($validated['abandon_reason'] ?? '')) === '') {
+            return response()->json([
+                'success' => false,
+                'message' => 'A non-empty reason is required to abandon a pending operation.',
+                'errors' => ['abandon_reason' => ['Please provide a reason for abandoning this pending operation.']],
+            ], 422);
+        }
+
+        $taskRecord = $this->findTaskInProject($project, $task);
+
+        if (!$taskRecord) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The selected task does not belong to this project.',
+            ], 404);
+        }
+
+        $mapping = ProjectGithubRepositoryMapping::where('project_id', $project)
+            ->where('repository_id', $validated['repository_id'])
+            ->first();
+
+        // GB-R02: Allow reconcile or abandon directly by expected_operation_id even when mapping is missing or disconnected.
+        if ((!$mapping || $mapping->connection_status !== 'connected') && !empty($validated['expected_operation_id'])) {
+            $pendingRow = ProjectTaskGithubBranch::where('operation_id', (string) $validated['expected_operation_id'])
+                ->where('project_id', $project)
+                ->where('task_id', $task)
+                ->where('repository_id', (int) $validated['repository_id'])
+                ->where('branch_status', 'pending')
+                ->first();
+
+            if ($pendingRow) {
+                return $this->executeBranchOperation($project, $task, function () use ($branchService, $pendingRow, $validated, $action) {
+                    $result = $branchService->resolvePendingOperationById(
+                        (string) $pendingRow->operation_id,
+                        $action,
+                        auth()->id(),
+                        (bool) ($validated['link_existing'] ?? false),
+                        $validated['expected_branch_name'] ?? $pendingRow->branch_name,
+                        $validated['expected_head_sha'] ?? null,
+                        $validated['abandon_reason'] ?? null
+                    );
+
+                    if ($result['requires_link_confirmation'] ?? false) {
+                        return response()->json([
+                            'success' => false,
+                            'requires_link_confirmation' => true,
+                            'message' => $result['message'],
+                            'existing_branch' => $result['existing_branch'],
+                        ], 409);
+                    }
+
+                    $payload = [
+                        'success' => true,
+                        'requires_link_confirmation' => false,
+                        'status' => $result['status'] ?? null,
+                        'reconciled' => (bool) ($result['reconciled'] ?? false),
+                        'abandoned' => (bool) ($result['abandoned'] ?? (($result['status'] ?? null) === 'abandoned')),
+                        'message' => $result['message'],
+                    ];
+
+                    if (!empty($result['branch'])) {
+                        $payload['branch'] = $this->formatBranch($result['branch']);
+                    }
+
+                    return response()->json($payload);
+                });
+            }
+        }
+
+        if (!$mapping) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The selected repository is not mapped to this project.',
+            ], 422);
+        }
+
+        if ($action !== 'abandon' && $mapping->connection_status !== 'connected') {
+            return response()->json([
+                'success' => false,
+                'message' => 'The selected repository mapping is not connected.',
+            ], 422);
+        }
+
+        return $this->executeBranchOperation($project, $task, function () use (
+            $branchService,
+            $project,
+            $taskRecord,
+            $mapping,
+            $validated,
+            $action
+        ) {
+            $result = $branchService->reconcilePendingBranch(
+                $project,
+                $taskRecord,
+                $mapping,
+                (string) ($validated['source_branch'] ?? ''),
+                auth()->id(),
+                (bool) ($validated['link_existing'] ?? false),
+                $validated['expected_head_sha'] ?? null,
+                $validated['expected_branch_name'] ?? null,
+                $validated['expected_operation_id'] ?? null,
+                $action,
+                $validated['abandon_reason'] ?? null
+            );
+
+            if ($result['requires_link_confirmation'] ?? false) {
+                return response()->json([
+                    'success' => false,
+                    'requires_link_confirmation' => true,
+                    'message' => $result['message'],
+                    'existing_branch' => $result['existing_branch'],
+                ], 409);
+            }
+
+            $payload = [
+                'success' => true,
+                'requires_link_confirmation' => false,
+                'status' => $result['status'] ?? null,
+                'reconciled' => (bool) ($result['reconciled'] ?? false),
+                'abandoned' => (bool) ($result['abandoned'] ?? (($result['status'] ?? null) === 'abandoned')),
+                'message' => $result['message'],
+            ];
+
+            if (!empty($result['branch'])) {
+                $payload['branch'] = $this->formatBranch($result['branch']);
+            }
+
+            return response()->json($payload);
+        });
+    }
+
+    /**
+     * Authorized administrative resolution/abandonment endpoint by operation_id (GB-R02 / GB-R21),
+     * supporting orphaned rows where task_id is NULL or the remote repo/mapping is gone.
+     */
+    public function resolvePendingOperation(
+        Request $request,
+        string $operationId,
+        ProjectService $projectService,
+        ProjectTaskGithubBranchService $branchService
+    ): JsonResponse {
+        $pendingRow = ProjectTaskGithubBranch::where('operation_id', $operationId)->first();
+
+        if (!$pendingRow) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The requested pending branch operation was not found.',
+            ], 404);
+        }
+
+        $projectService->authorizeProjectIntegrationManagement((int) $pendingRow->project_id);
+
+        $validated = $request->validate([
+            'action' => ['nullable', 'in:reconcile,abandon'],
+            'link_existing' => ['nullable', 'boolean'],
+            'expected_branch_name' => ['nullable', 'required_if:link_existing,1,true', 'required_if:action,abandon', 'string', 'max:191'],
+            'expected_head_sha' => ['nullable', 'required_if:link_existing,1,true', 'string', 'regex:/^[0-9a-f]{40}$/i'],
+            'abandon_reason' => ['nullable', 'required_if:action,abandon', 'string', 'max:255'],
+            'acknowledge_unknown_remote' => ['nullable', 'required_if:action,abandon', 'accepted'],
+        ]);
+
+        $action = (string) ($validated['action'] ?? 'reconcile');
+
+        if ($action === 'abandon' && trim((string) ($validated['abandon_reason'] ?? '')) === '') {
+            return response()->json([
+                'success' => false,
+                'message' => 'A non-empty reason is required to abandon a pending operation.',
+                'errors' => ['abandon_reason' => ['Please provide a reason for abandoning this pending operation.']],
+            ], 422);
+        }
+
+        return $this->executeBranchOperation(
+            (int) $pendingRow->project_id,
+            (int) ($pendingRow->task_id ?? 0),
+            function () use ($branchService, $operationId, $action, $validated) {
+                $result = $branchService->resolvePendingOperationById(
+                    $operationId,
+                    $action,
+                    auth()->id(),
+                    (bool) ($validated['link_existing'] ?? false),
+                    $validated['expected_branch_name'] ?? null,
+                    $validated['expected_head_sha'] ?? null,
+                    $validated['abandon_reason'] ?? null
+                );
+
+                if ($result['requires_link_confirmation'] ?? false) {
+                    return response()->json([
+                        'success' => false,
+                        'requires_link_confirmation' => true,
+                        'message' => $result['message'],
+                        'existing_branch' => $result['existing_branch'],
+                    ], 409);
+                }
+
+                $payload = [
+                    'success' => true,
+                    'requires_link_confirmation' => false,
+                    'status' => $result['status'] ?? null,
+                    'reconciled' => (bool) ($result['reconciled'] ?? false),
+                    'abandoned' => (bool) ($result['abandoned'] ?? (($result['status'] ?? null) === 'abandoned')),
+                    'message' => $result['message'],
+                ];
+
+                if (!empty($result['branch'])) {
+                    $payload['branch'] = $this->formatBranch($result['branch']);
+                }
+
+                return response()->json($payload);
+            }
+        );
+    }
+
+    private function processBranchRequest(
+        Request $request,
+        int $project,
+        int $task,
+        ProjectService $projectService,
+        ProjectTaskGithubBranchService $branchService,
+        bool $linkExisting
+    ): JsonResponse {
+        // GB01 / GB09: Enforce explicit write authorization & validation outside broad catches.
+        $projectService->authorizeTaskBranchManagement($project);
+
+        $rules = [
+            'repository_id' => ['required', 'integer'],
+            'source_branch' => $linkExisting
+                ? ['nullable', 'string', 'max:255']
+                : ['required', 'string', 'max:255'],
+            'expected_branch_name' => ['required', 'string', 'max:191'],
+            'expected_operation_id' => ['nullable', 'string', 'max:64'],
+            'confirmation_token' => ['nullable', 'string', 'max:512'],
+            'create_additional' => ['nullable', 'boolean'],
+        ];
+
+        if ($linkExisting) {
+            $rules['expected_head_sha'] = ['required', 'string', 'regex:/^[0-9a-f]{40}$/i'];
+        } else {
+            $rules['expected_head_sha'] = ['nullable', 'string', 'regex:/^[0-9a-f]{40}$/i'];
+        }
+
+        $validated = $request->validate($rules);
+
+        // Verify task belongs to the selected project.
+        $taskRecord = $this->findTaskInProject($project, $task);
+
+        if (!$taskRecord) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The selected task does not belong to this project.',
+            ], 404);
+        }
+
+        // Retrieve active repository mapping for this project.
+        $mapping = ProjectGithubRepositoryMapping::where('project_id', $project)
+            ->where('repository_id', $validated['repository_id'])
+            ->first();
+
+        if (!$mapping) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The selected repository is not mapped to this project.',
+            ], 422);
+        }
+
+        if ($mapping->connection_status !== 'connected') {
+            return response()->json([
+                'success' => false,
+                'message' => 'The selected repository mapping is not connected.',
+            ], 422);
+        }
+
+        return $this->executeBranchOperation($project, $task, function () use (
+            $branchService,
+            $project,
+            $taskRecord,
+            $mapping,
+            $validated,
+            $linkExisting
+        ) {
+            $result = $branchService->createBranch(
+                $project,
+                $taskRecord,
+                $mapping,
+                (string) ($validated['source_branch'] ?? ''),
+                auth()->id(),
+                $linkExisting,
+                $validated['expected_branch_name'],
+                $validated['expected_head_sha'] ?? null,
+                (bool) ($validated['create_additional'] ?? false),
+                $validated['expected_operation_id'] ?? null,
+                $validated['confirmation_token'] ?? null
+            );
+
+            if ($result['requires_link_confirmation'] ?? false) {
+                return response()->json([
+                    'success' => false,
+                    'requires_link_confirmation' => true,
+                    'message' => $result['message'],
+                    'existing_branch' => $result['existing_branch'],
+                ], 409);
+            }
+
+            return response()->json([
+                'success' => true,
+                'requires_link_confirmation' => false,
+                'message' => $result['message'],
+                'branch' => $this->formatBranch($result['branch']),
+            ]);
+        });
+    }
+
+    private function executeBranchOperation(int $project, int $task, callable $operation): JsonResponse
+    {
+        try {
+            return $operation();
+        } catch (GithubBranchConflictException $e) {
+            return response()->json(array_merge([
+                'success' => false,
+                'requires_link_confirmation' => false,
+                'requires_branch_reconfirmation' => false,
+                'message' => $e->getMessage(),
+            ], $e->getPayload()), 409);
+        } catch (ConflictHttpException $e) {
+            return response()->json([
+                'success' => false,
+                'requires_link_confirmation' => false,
+                'message' => $e->getMessage(),
+            ], 409);
+        } catch (HttpExceptionInterface $e) {
+            return response()->json([
+                'success' => false,
+                'requires_link_confirmation' => false,
+                'message' => $e->getMessage(),
+            ], $e->getStatusCode());
+        } catch (QueryException|PDOException $e) {
+            // GB09 / GB14: Catch QueryException/PDOException BEFORE RuntimeException so DB details never leak.
+            $errorCode = $e->errorInfo[1] ?? null;
+            $sqlState = $e->errorInfo[0] ?? null;
+
+            if ($errorCode === 1062 || $sqlState === '23505') {
+                return response()->json([
+                    'success' => false,
+                    'requires_link_confirmation' => false,
+                    'message' => 'A branch for this task and repository already exists.',
+                ], 409);
+            }
+
+            Log::error('Database error while processing GitHub branch.', [
+                'project_id' => $project,
+                'task_id' => $task,
+                'exception' => get_class($e),
+                'code' => $e->getCode(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Something went wrong while processing the GitHub branch.',
+            ], 500);
+        } catch (RuntimeException $e) {
+            return response()->json([
+                'success' => false,
+                'requires_link_confirmation' => false,
+                'message' => $e->getMessage(),
+            ], 422);
+        } catch (Throwable $e) {
+            Log::error('Unexpected error while processing GitHub branch.', [
+                'project_id' => $project,
+                'task_id' => $task,
+                'exception' => get_class($e),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Something went wrong while processing the GitHub branch.',
+            ], 500);
+        }
+    }
+
+    /**
+     * Download consolidated three-dot code review patch (main...branch) for a created active branch.
+     * Patch content is streamed directly from GitHub in memory and never persisted.
+     */
+    public function downloadPatch(
+        int $project,
+        int $task,
+        int $branchMapping,
+        ProjectService $projectService,
+        CodeReviewPatchService $patchService
+    ): Response {
+        $authorizedProject = $projectService->authorizeTaskBranchRead($project);
+
+        if (!$this->findTaskInProject($project, $task)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The selected task does not belong to this project.',
+            ], 404);
+        }
+
+        $branch = ProjectTaskGithubBranch::where('id', $branchMapping)
+            ->where('project_id', $project)
+            ->where('task_id', $task)
+            ->first();
+
+        if (!$branch) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The selected branch mapping was not found for this task.',
+            ], 404);
+        }
+
+        $lifecycleStatus = $branch->remote_lifecycle_status ?? ProjectTaskGithubBranchService::REMOTE_LIFECYCLE_ACTIVE;
+
+        if (
+            $branch->branch_status !== 'created' ||
+            $lifecycleStatus !== ProjectTaskGithubBranchService::REMOTE_LIFECYCLE_ACTIVE
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Code review patch download is only available for active created branches.',
+            ], 422);
+        }
+
+        $mapping = ProjectGithubRepositoryMapping::with('githubConfiguration')
+            ->where('project_id', $project)
+            ->where('repository_id', $branch->repository_id)
+            ->first();
+
+        if (!$mapping) {
+            return response()->json([
+                'success' => false,
+                'message' => 'The repository mapping for this branch is no longer configured for this project.',
+            ], 422);
+        }
+
+        if ($mapping->connection_status !== 'connected') {
+            return response()->json([
+                'success' => false,
+                'message' => 'The repository mapping for this branch is not connected.',
+            ], 422);
+        }
+
+        $configuration = $mapping->githubConfiguration;
+
+        if (
+            !$configuration ||
+            !$configuration->integration_status ||
+            $configuration->connection_status !== 'connected'
+        ) {
+            return response()->json([
+                'success' => false,
+                'message' => 'GitHub integration credentials for this repository are inactive or disconnected.',
+            ], 422);
+        }
+
+        $owner = trim((string) $mapping->repository_owner);
+        $repo = trim((string) $mapping->repository_name);
+
+        if ($owner === '' || $repo === '') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Repository details are incomplete for patch generation.',
+            ], 422);
+        }
+
+        $repositoryUrl = 'https://github.com/' . $owner . '/' . $repo;
+        $projectLabel = trim((string) ($authorizedProject->project_name ?? 'project')) . '_' . $repo;
+        $taskLabel = $task . '_MAP' . $branch->id;
+
+        try {
+            $response = $patchService->downloadPatch(
+                repositoryUrl: $repositoryUrl,
+                branchName: (string) $branch->branch_name,
+                accessToken: (string) $configuration->access_token,
+                baseBranch: 'main',
+                projectName: $projectLabel,
+                taskId: $taskLabel,
+                apiBaseUrl: (string) ($configuration->github_api_url ?: 'https://api.github.com')
+            );
+
+            Log::info('GitHub code review patch downloaded.', [
+                'project_id' => $project,
+                'task_id' => $task,
+                'branch_mapping_id' => $branch->id,
+                'repository_id' => $branch->repository_id,
+                'branch_name' => $branch->branch_name,
+                'user_id' => auth()->id(),
+            ]);
+
+            return $response;
+        } catch (RuntimeException $e) {
+            $code = (int) $e->getCode();
+            $status = in_array($code, [413, 422, 429, 502], true) ? $code : 502;
+
+            Log::warning('GitHub code review patch download failed.', [
+                'project_id' => $project,
+                'task_id' => $task,
+                'branch_mapping_id' => $branch->id,
+                'repository_id' => $branch->repository_id,
+                'branch_name' => $branch->branch_name,
+                'user_id' => auth()->id(),
+                'status' => $status,
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage(),
+            ], $status);
+        } catch (Throwable $e) {
+            Log::error('Unexpected error while generating GitHub code review patch.', [
+                'project_id' => $project,
+                'task_id' => $task,
+                'branch_mapping_id' => $branch->id,
+                'repository_id' => $branch->repository_id,
+                'user_id' => auth()->id(),
+                'exception' => get_class($e),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Unable to generate code review patch right now.',
+            ], 502);
+        }
+    }
+
+    private function findTaskInProject(int $projectId, int $taskId): ?ProjectTask
+    {
+        return ProjectTask::where('id', $taskId)
+            ->where('project_id', $projectId)
+            ->first();
+    }
+
+    private function loadProjectRepositoryMappingsByRepoId(int $projectId): Collection
+    {
+        return ProjectGithubRepositoryMapping::with('githubConfiguration')
+            ->where('project_id', $projectId)
+            ->get()
+            ->keyBy('repository_id');
+    }
+
+    private function formatBranch(ProjectTaskGithubBranch $branch, ?Collection $mappingsByRepoId = null): array
+    {
+        $lifecycleStatus = $branch->remote_lifecycle_status ?? ProjectTaskGithubBranchService::REMOTE_LIFECYCLE_ACTIVE;
+
+        if ($lifecycleStatus === ProjectTaskGithubBranchService::REMOTE_LIFECYCLE_MISSING) {
+            $effectiveStatus = 'deleted';
+        } elseif ($lifecycleStatus === ProjectTaskGithubBranchService::REMOTE_LIFECYCLE_UNKNOWN) {
+            $effectiveStatus = 'unknown';
+        } else {
+            $effectiveStatus = $branch->branch_status;
+        }
+
+        $showPatchDownload = $branch->branch_status === 'created'
+            && $lifecycleStatus === ProjectTaskGithubBranchService::REMOTE_LIFECYCLE_ACTIVE;
+
+        $canDownloadPatch = false;
+        $patchDisabledReason = null;
+        $downloadPatchUrl = null;
+
+        if ($showPatchDownload && $branch->task_id !== null) {
+            $downloadPatchUrl = route('projects.tasks.github-branches.code-review-patch', [
+                'project' => $branch->project_id,
+                'task' => $branch->task_id,
+                'branchMapping' => $branch->id,
+            ]);
+
+            $mapping = $mappingsByRepoId?->get($branch->repository_id);
+            $configuration = $mapping?->githubConfiguration;
+
+            if (!$mapping) {
+                $patchDisabledReason = 'Repository mapping is missing for this project.';
+            } elseif ($mapping->connection_status !== 'connected') {
+                $patchDisabledReason = 'Repository mapping is not connected.';
+            } elseif (
+                !$configuration ||
+                !$configuration->integration_status ||
+                $configuration->connection_status !== 'connected'
+            ) {
+                $patchDisabledReason = 'GitHub credentials for this repository are inactive or disconnected.';
+            } else {
+                $canDownloadPatch = true;
+            }
+        }
+
+        return [
+            'id' => $branch->id,
+            'repository_id' => $branch->repository_id,
+            'repository_owner' => $branch->repository_owner,
+            'repository_name' => $branch->repository_name,
+            'branch_name' => $branch->branch_name,
+            'source_branch' => $branch->source_branch,
+            'source_commit_sha' => $branch->source_commit_sha,
+            'linked_head_sha' => $branch->linked_head_sha,
+            'source_origin_status' => $branch->source_origin_status,
+            'remote_lifecycle_status' => $lifecycleStatus,
+            'remote_last_checked_at' => $branch->remote_last_checked_at?->toIso8601String(),
+            'remote_last_checked_at_formatted' => $branch->remote_last_checked_at?->format('d M Y, h:i A'),
+            'branch_url' => $branch->resolved_branch_url,
+            'branch_status' => $effectiveStatus,
+            'show_patch_download' => $showPatchDownload,
+            'can_download_patch' => $canDownloadPatch,
+            'patch_disabled_reason' => $patchDisabledReason,
+            'download_patch_url' => $downloadPatchUrl,
+            'created_by_name' => $branch->creator
+                ? trim($branch->creator->firstname . ' ' . $branch->creator->lastname)
+                : '-',
+            'created_at' => $branch->created_at?->toIso8601String(),
+            'created_at_formatted' => $branch->created_at?->format('d M Y, h:i A') ?? '-',
+        ];
+    }
+
+    private function formatPendingOperation(ProjectTaskGithubBranch $row): array
+    {
+        return [
+            'id' => $row->id,
+            'project_id' => $row->project_id,
+            'task_id' => $row->task_id,
+            'task_title' => $row->task?->title,
+            'is_orphaned' => $row->task_id === null,
+            'repository_mapping_id' => $row->repository_mapping_id,
+            'repository_id' => $row->repository_id,
+            'repository_owner' => $row->repository_owner,
+            'repository_name' => $row->repository_name,
+            'branch_name' => $row->branch_name,
+            'source_branch' => $row->source_branch,
+            'operation_id' => $row->operation_id,
+            'operation_state' => $row->operation_state ?? 'pending',
+            'remote_lifecycle_status' => $row->remote_lifecycle_status ?? ProjectTaskGithubBranchService::REMOTE_LIFECYCLE_UNKNOWN,
+            'has_active_lease' => $row->hasActiveOperationLease(ProjectTaskGithubBranchService::OPERATION_LEASE_SECONDS),
+            'created_by_name' => $row->creator
+                ? trim($row->creator->firstname . ' ' . $row->creator->lastname)
+                : '-',
+            'created_at' => $row->created_at?->toIso8601String(),
+            'created_at_formatted' => $row->created_at?->format('d M Y, h:i A') ?? '-',
+            'age_human' => $row->created_at?->diffForHumans() ?? '-',
+        ];
+    }
+}
